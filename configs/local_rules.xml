@@ -2,10 +2,20 @@
   <!-- Détection critique SQL Injection (MITRE ATT&CK T1190) -->
   <rule id="100002" level="12">
     <if_sid>31100</if_sid>
-    <match>UNION%20SELECT|UNION SELECT|SELECT.*FROM</match>
+    <url type="pcre2">(?i)(union.*select|select.*from)</url>
     <description>SOC Alert: SQL Injection (SQLi) attempt detected from $(srcip)</description>
     <mitre>
       <id>T1190</id>
+    </mitre>
+  </rule>
+
+  <!-- Détection critique Path Traversal / LFI (MITRE ATT&CK T1083) -->
+  <rule id="100003" level="12">
+    <if_sid>31100</if_sid>
+    <url type="pcre2">(\.\./|\.\.\\|/etc/passwd|/etc/shadow)</url>
+    <description>SOC Alert: Path Traversal / LFI attempt detected from $(srcip)</description>
+    <mitre>
+      <id>T1083</id>
     </mitre>
   </rule>
 </group>
