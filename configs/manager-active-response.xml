@@ -4,8 +4,7 @@
     <disabled>no</disabled>
     <command>firewall-drop</command>
     <location>local</location>
-    <level>10</level>
-    <rules_id>31103,100002,5712,5758,5760,40111</rules_id>
+    <rules_id>31103,100002,100003,5712,5758,5763,40111</rules_id>
     <timeout>600</timeout>
   </active-response>
 </ossec_config>

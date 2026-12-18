@@ -25,7 +25,7 @@ This project documents the end-to-end design, deployment, and validation of a vi
 
 ### Key Objectives Achieved:
 * **Centralized Telemetry Ingestion:** Encrypted TCP log forwarding (`1514/tcp`, AES encryption) from the Ubuntu endpoint to the Dockerized Wazuh Manager, monitoring both web server access logs (`/var/log/nginx/access.log`) and system authentication journals (`/var/log/auth.log` via `rsyslog`).
-* **Custom SIEM Detection Engineering:** Creation of high-fidelity XML correlation rules (`rule.id: 100002`, Severity Level 12) mapped to the **MITRE ATT&CK** matrix (`T1190` & `T1110`).
+* **Custom SIEM Detection Engineering:** Creation of high-fidelity XML detection rules (`rule.id: 100002` for SQLi, `rule.id: 100003` for Path Traversal / LFI, Severity Level 12) mapped to the **MITRE ATT&CK** matrix (`T1190`, `T1083`, and `T1110`).
 * **Sub-Second SOAR Active Response:** Automated execution of the `firewall-drop` script via `wazuh-execd`, dynamically injecting `iptables` kernel drop rules to quarantine the attacker IP (`192.168.100.235`) in **429 milliseconds**.
 
 ---
@@ -104,34 +104,45 @@ On Ubuntu 26.04.1 LTS, `rsyslog` was deployed alongside the Wazuh Agent to ensur
 </ossec_config>
 ~~~
 
-### 2. Custom Detection Engineering (`rules/local_rules.xml`)
-While Wazuh includes default web rules (`31100`–`31106`), a dedicated high-severity SOC rule (`rule.id: 100002`, **Level 12**) was engineered on the Manager to specifically flag SQL Injection (`UNION SELECT`) and sensitive file probing (`/etc/passwd`) with explicit **MITRE ATT&CK `T1190`** enrichment:
+### 2. Custom Detection Engineering (`configs/local_rules.xml`)
+While Wazuh includes default web rules (`31100`–`31106`), two dedicated high-severity SOC rules (**Level 12**) are defined for the Manager using `<url type="pcre2">` to flag SQL Injection (`rule.id: 100002`, **MITRE ATT&CK `T1190`**) and Path Traversal / LFI (`rule.id: 100003`, **MITRE ATT&CK `T1083`**):
 
 ~~~xml
 <!-- /var/ossec/etc/rules/local_rules.xml (Wazuh Manager) -->
 <group name="local,syslog,sshd,web,">
+  <!-- Détection critique SQL Injection (MITRE ATT&CK T1190) -->
   <rule id="100002" level="12">
     <if_sid>31100</if_sid>
-    <url>UNION%20SELECT|SELECT.*FROM|/etc/passwd</url>
+    <url type="pcre2">(?i)(union.*select|select.*from)</url>
     <description>SOC Alert: SQL Injection (SQLi) attempt detected from $(srcip)</description>
     <mitre>
       <id>T1190</id>
+    </mitre>
+  </rule>
+
+  <!-- Détection critique Path Traversal / LFI (MITRE ATT&CK T1083) -->
+  <rule id="100003" level="12">
+    <if_sid>31100</if_sid>
+    <url type="pcre2">(\.\./|\.\.\\|/etc/passwd|/etc/shadow)</url>
+    <description>SOC Alert: Path Traversal / LFI attempt detected from $(srcip)</description>
+    <mitre>
+      <id>T1083</id>
     </mitre>
   </rule>
 </group>
 ~~~
 
 ### 3. SOAR Active Response Configuration (`configs/manager-active-response.xml`)
-To automate threat containment, the Wazuh Manager was configured to trigger the local `firewall-drop` binary on the affected agent for **600 seconds (10 minutes)** whenever critical web or SSH brute-force rules are triggered:
+To automate threat containment, the Wazuh Manager is configured to trigger the local `firewall-drop` binary on the affected agent for **600 seconds (10 minutes)** only for explicit high-confidence web and SSH brute-force rule IDs (without `<level>10</level>`, because Wazuh evaluates `<level>` and `<rules_id>` with a logical OR, and using `5763` rather than `5760` so single failed SSH logins do not block immediately):
 
 ~~~xml
-<!-- /var/ossec/etc/ossec.conf (Wazuh Manager) -->
+<!-- À insérer dans /var/ossec/etc/ossec.conf sur le Wazuh Manager -->
 <ossec_config>
   <active-response>
     <disabled>no</disabled>
     <command>firewall-drop</command>
     <location>local</location>
-    <rules_id>31103,100002,5712,5758,5760</rules_id>
+    <rules_id>31103,100002,100003,5712,5758,5763,40111</rules_id>
     <timeout>600</timeout>
   </active-response>
 </ossec_config>
@@ -141,23 +152,24 @@ To automate threat containment, the Wazuh Manager was configured to trigger the 
 
 ## Purple Team Scenarios: Attack & Detection Engineering
 
-### Scenario 1: Web Application Exploitation (SQLi & LFI — MITRE T1190)
+### Scenario 1: Web Application Exploitation (SQLi & LFI — MITRE T1190 / T1083)
 
 #### 🔴 Red Team Execution (Kali Linux — `192.168.100.235`)
 Three distinct web attacks were executed against the Ubuntu Nginx server (`192.168.100.240`):
 1. **Union-Based SQL Injection (SQLi):** Attempting to extract credentials from the `users` table.
-2. **Directory Traversal / Local File Inclusion (LFI):** Attempting to read `/etc/passwd`.
+2. **Directory Traversal / Local File Inclusion (LFI):** Attempting to read `/etc/passwd` (using `--path-as-is` so `curl` does not normalize `../` before sending the request).
 3. **Automated Vulnerability Scanner Emulation:** Spoofing the `Nikto/2.1.6` User-Agent header.
 
 ~~~bash
 curl -i "http://192.168.100.240/index.html?id=1%20UNION%20SELECT%20username,password%20FROM%20users--"
-curl -i "http://192.168.100.240/../../../../etc/passwd"
+curl -i --path-as-is "http://192.168.100.240/../../../../etc/passwd"
 curl -i -A "Nikto/2.1.6" "http://192.168.100.240/"
 ~~~
 
 ![Web Attacks from Kali](screenshots/web-attacks-kali.png)
 
-#### 🔵 Blue Team Detection Pipeline
+#### 🔵 Blue Team Detection Pipeline (Initial Lab Run)
+> **Note:** The captured logs, screenshots, and metrics below come from the **initial lab execution** (prior to updating `configs/local_rules.xml` to `<url type="pcre2">` + rule `100003` and updating `configs/manager-active-response.xml` to replace `5760` with `5763` and remove `<level>10</level>`). They were not re-captured after those configuration updates.
 * **Raw Log Captured (`/var/log/nginx/access.log`):**
   ~~~text
   192.168.100.235 - - [04/Oct/2026:15:14:20 +0000] "GET /index.html?id=1%20UNION%20SELECT%20username,password%20FROM%20users-- HTTP/1.1" 404 162 "-" "curl/8.20.0"
@@ -178,8 +190,8 @@ A high-velocity password-guessing attack was launched against the OpenSSH daemon
 hydra -l root -P /usr/share/wordlists/metasploit/unix_passwords.txt -t 4 ssh://192.168.100.240
 ~~~
 
-#### 🔵 Blue Team Multi-Stage Correlation
-Wazuh ingested the `/var/log/auth.log` stream (**151 hits**) and escalated severity across multiple correlation tiers:
+#### 🔵 Blue Team Multi-Stage Correlation (Initial Lab Run)
+Wazuh ingested the `/var/log/auth.log` stream (**151 hits**) during the initial lab execution and escalated severity across multiple correlation tiers (note: `5760` appeared in the initial capture; the updated `configs/manager-active-response.xml` triggers `firewall-drop` on `5763` rather than `5760`):
 
 | Rule ID | Severity Level | Rule Description | Security Significance |
 | :---: | :---: | :--- | :--- |
@@ -194,6 +206,8 @@ Wazuh ingested the `/var/log/auth.log` stream (**151 hits**) and escalated sever
 ---
 
 ## SOAR Implementation: Automated Kernel-Level Remediation
+
+> **Historical Evidence Note:** The captures and timings in this section and in *Key Security Metrics & Results* reflect the **initial lab execution** and were not re-run after the `configs/` hardening updates.
 
 ### 1. Network Isolation Proof (Attacker Perspective)
 Immediately after dispatching the SQL Injection payload at `15:14:20 GMT`, Kali Linux attempted to verify connectivity to `192.168.100.240` via ICMP echo requests (`ping -c 3`). All packets were dropped (**`100% packet loss`**), confirming total network isolation:
@@ -225,12 +239,12 @@ In the Wazuh Threat Hunting dashboard, the chronological event stream demonstrat
 
 ## Key Security Metrics & Results
 
-| Metric | Measured Value | Details |
+| Metric | Measured Value (Initial Run) | Details |
 | :--- | :---: | :--- |
 | **Mean Time to Detect (MTTD)** | **~1.0 second** | Nginx request (`15:14:20`) to Wazuh alert indexing (`15:14:21.734`) |
 | **Mean Time to Respond (MTTR)** | **429 milliseconds** | Alert generation (`16:14:21.734`) to `iptables` block (`16:14:22.163`) |
 | **Quarantine Duration** | **600 seconds (10 min)** | Configurable TTL with automatic unblocking (`rule.id: 652`) |
-| **MITRE ATT&CK Coverage** | **`T1190`, `T1110`** | Initial Access (Web Exploitation) & Credential Access (Brute-Force) |
+| **MITRE ATT&CK Coverage (Configured)** | **`T1190`, `T1083`, `T1110`** | Web Exploitation (`100002`), Path Traversal / LFI (`100003`), Brute-Force (`T1110`) |
 
 ---
 
@@ -240,16 +254,15 @@ In the Wazuh Threat Hunting dashboard, the chronological event stream demonstrat
 wazuh-soc-soar-lab/
 ├── configs/
 │   ├── agent-ossec.conf              # Ubuntu 26.04 Wazuh Agent log collection config
+│   ├── local_rules.xml               # Custom Level 12 SQLi (100002) & LFI (100003) rules
 │   └── manager-active-response.xml   # Wazuh Manager SOAR firewall-drop configuration
-├── rules/
-│   └── local_rules.xml               # Custom Level 12 SQLi detection rule (ID 100002)
 ├── screenshots/
-│   ├── 01-agent-active.png
-│   ├── 02-web-attacks-kali.png
-│   ├── 03-ssh-bruteforce-alerts.png
-│   ├── 04-kali-blocked-ping.png
-│   ├── 05-iptables-active-response-log.png
-│   └── 06-soar-correlation-dashboard.png
+│   ├── agent-active.png
+│   ├── web-attacks-kali.png
+│   ├── ssh-bruteforce-alerts.png
+│   ├── kali-blocked-ping.png
+│   ├── iptables-active-response-log.png
+│   └── soar-correlation-dashboard.png
 └── README.md                         # Project documentation
 ~~~
 
@@ -266,7 +279,7 @@ wazuh-soc-soar-lab/
    sudo systemctl enable --now rsyslog nginx ssh wazuh-agent
    ~~~
 3. **Apply Custom Rules & Active Response on Wazuh Manager:**
-   * Copy `rules/local_rules.xml` to `/var/ossec/etc/rules/local_rules.xml`.
+   * Copy `configs/local_rules.xml` to `/var/ossec/etc/rules/local_rules.xml`.
    * Append `configs/manager-active-response.xml` into `/var/ossec/etc/ossec.conf`.
    * Restart the Manager: `/var/ossec/bin/wazuh-control restart`.
 4. **Execute Offensive Tests from Kali (`192.168.100.235`):**
